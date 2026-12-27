@@ -1,0 +1,21 @@
+[Unit]
+Description=KomaMotion Studio (Frontend + VPS API Single-Port 3000)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/data/home/anime-motion-studio/vps-api
+EnvironmentFile=/data/home/anime-motion-studio/vps-api/.env
+ExecStart=/usr/bin/node /data/home/anime-motion-studio/vps-api/dist/server.js
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+# Resource & security hardening friendly to InstaBox container/VM
+NoNewPrivileges=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
