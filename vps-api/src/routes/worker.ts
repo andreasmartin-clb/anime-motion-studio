@@ -6,10 +6,12 @@ import multer from 'multer'
 import { config, paths } from '../config.js'
 import {
   claimNextColabJob,
+  failOrphanedColabProcessingJobs,
   getJobById,
   markJobDone,
   markJobFailed,
   recordWorkerHeartbeat,
+  touchJobUpdatedAt,
 } from '../db.js'
 
 const MAX_PSD_UPLOAD_BYTES = 128 * 1024 * 1024 // 128 MB max PSD from Colab
@@ -44,13 +46,20 @@ workerRouter.use(verifyWorkerSecret)
 workerRouter.post('/heartbeat', (req, res) => {
   const workerId = String(req.header('X-Worker-Id') || 'colab-t4-default').slice(0, 64)
   const status = typeof req.body?.status === 'string' ? req.body.status.slice(0, 32) : 'busy'
+  const jobId = typeof req.body?.jobId === 'string' ? req.body.jobId.trim() : ''
   recordWorkerHeartbeat(workerId, status)
+  if (jobId) {
+    touchJobUpdatedAt(jobId)
+  }
   res.json({ ok: true, workerId, status })
 })
 
 workerRouter.get('/next-job', (req, res) => {
   const workerId = String(req.header('X-Worker-Id') || 'colab-t4-default').slice(0, 64)
   recordWorkerHeartbeat(workerId, 'online')
+
+  // Idle worker is asking for a new job -> any Colab job stuck in 'processing' for >45s without heartbeat is orphaned
+  failOrphanedColabProcessingJobs(new Date(Date.now() - 45_000).toISOString())
 
   const job = claimNextColabJob()
   if (!job) {

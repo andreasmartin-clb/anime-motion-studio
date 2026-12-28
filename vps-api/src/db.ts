@@ -180,6 +180,22 @@ export function listExpiredJobs(cutoffIso: string): JobRow[] {
     .all(cutoffIso) as JobRow[]
 }
 
+export function touchJobUpdatedAt(id: string): void {
+  const now = new Date().toISOString()
+  db.prepare(`UPDATE jobs SET updated_at = ? WHERE id = ? AND status = 'processing'`).run(now, id)
+}
+
+export function failOrphanedColabProcessingJobs(cutoffIso: string): number {
+  const now = new Date().toISOString()
+  const info = db
+    .prepare(
+      `UPDATE jobs SET status = 'failed', error_message = 'Worker Colab terputus atau restart saat memproses. Silakan unggah ulang.', updated_at = ?
+       WHERE provider = 'colab' AND status = 'processing' AND updated_at < ?`
+    )
+    .run(now, cutoffIso)
+  return info.changes
+}
+
 export function failStaleProcessingJobs(cutoffIso: string): number {
   const now = new Date().toISOString()
   const info = db

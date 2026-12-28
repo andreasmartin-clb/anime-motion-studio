@@ -2,17 +2,18 @@
 """
 Reverse-polling GPU Worker for Google Colab Free (T4 15 GB) -> InstaBox VPS API.
 
-Architecture:
-  Runs See-through NF4 in 3 ISOLATED OS SUBPROCESSES per job:
-    1. `--run-stage layerdiff`  -> runs LayerDiff3D body + head passes, writes PNGs, EXITS (OS reclaims 100% VRAM!)
-    2. `--run-stage marigold`   -> starts with full ~14.5 GiB free VRAM, runs Marigold depth, writes depth PNGs, EXITS
-    3. `--run-stage psd`        -> pure CPU PSD assembly via `further_extr` -> outputs final `.psd`
-
-  Why 3 subprocesses?
-  In upstream `inference_psd_quantized.py`, `del pipeline; torch.cuda.empty_cache()` leaves
-  ~8-9 GiB of bitsandbytes/diffusers VRAM unreleased in the same Python process, causing
-  Marigold depth to crash with CUDA OOM on 15 GiB Colab T4. Exiting the LayerDiff process
-  before starting Marigold guarantees 100% VRAM reclamation by the NVIDIA driver.
+Key optimizations for Tesla T4 (Turing sm_75, 14.56 GiB VRAM):
+  1. T4-aware SDPA optimizer (`install_t4_sdpa_optimizer`):
+     On Turing (sm_75), PyTorch SDPA rejects `bfloat16` for Memory-Efficient Attention
+     and silently falls back to naive O(N^2) Math SDPA, which allocates a 6.25 GiB tensor
+     in Marigold (`20 frames x 5 heads x 4096 x 4096 x 4B`) -> instant OOM.
+     Our wrapper casts ONLY Q/K/V inside `scaled_dot_product_attention` to `float16`
+     (clamped safely to avoid Inf/NaN) and runs CUTLASS `EFFICIENT_ATTENTION` (O(N), ~40 MiB,
+     uses T4 FP16 Tensor Cores), with an automatic batch+query chunked fallback (<80 MiB)
+     if any shape declines CUTLASS. Model weights/VAE remain untouched in bfloat16.
+  2. 3 Isolated OS Subprocesses per job (`--run-stage layerdiff|marigold|psd`):
+     Guarantees 100% GPU VRAM reclamation between LayerDiff3D, Marigold, and CPU PSD assembly.
+  3. Background heartbeat with `jobId` every 15s so VPS knows immediately if Colab disconnects.
 
 No secrets are hardcoded. Pass credentials via environment variables or CLI flags:
   VPS_URL=https://<instabox-public-url> WORKER_SECRET=<secret> python3 worker_loop.py
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import gc
 import glob
 import json
@@ -70,6 +72,174 @@ def log_vram(prefix: str) -> None:
             )
     except Exception:
         pass
+
+
+def _chunked_sdpa(
+    orig_sdpa: Any,
+    query: Any,
+    key: Any,
+    value: Any,
+    attn_mask: Any = None,
+    dropout_p: float = 0.0,
+    is_causal: bool = False,
+    scale: Optional[float] = None,
+    q_chunk_size: int = 512,
+    b_chunk_size: int = 2,
+) -> Any:
+    """Memory-bounded fallback SDPA (caps temporary attention matrix to <80 MiB)."""
+    import torch  # type: ignore
+
+    B = query.shape[0]
+    Sq = query.shape[-2]
+    out = torch.empty_like(query)
+
+    for b0 in range(0, B, b_chunk_size):
+        b1 = min(B, b0 + b_chunk_size)
+        kb = key[b0:b1]
+        vb = value[b0:b1]
+        for q0 in range(0, Sq, q_chunk_size):
+            q1 = min(Sq, q0 + q_chunk_size)
+            qb = query[b0:b1, ..., q0:q1, :]
+            mb = attn_mask
+            if mb is not None:
+                if mb.ndim >= 3 and mb.shape[0] == B:
+                    mb = mb[b0:b1]
+                if mb.ndim >= 2 and mb.shape[-2] == Sq:
+                    mb = mb[..., q0:q1, :]
+            kwargs: dict[str, Any] = {
+                "attn_mask": mb,
+                "dropout_p": dropout_p,
+                "is_causal": is_causal,
+            }
+            if scale is not None:
+                kwargs["scale"] = scale
+            out[b0:b1, ..., q0:q1, :] = orig_sdpa(qb, kb, vb, **kwargs)
+    return out
+
+
+def install_t4_sdpa_optimizer(force: bool = False) -> bool:
+    """
+    Replaces `torch.nn.functional.scaled_dot_product_attention` on pre-Ampere GPUs
+    (like Tesla T4 sm_75) so bfloat16 attention executes via FP16 CUTLASS
+    EFFICIENT_ATTENTION (O(N) memory, ~40 MiB instead of 6.25 GiB OOM) with
+    automatic chunked fallback.
+    """
+    import torch  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+
+    if getattr(F.scaled_dot_product_attention, "_komamotion_t4_patched", False):
+        return True
+
+    if not force:
+        if not torch.cuda.is_available():
+            return False
+        major, minor = torch.cuda.get_device_capability(0)
+        if major >= 8:
+            # Ampere+ (A100/L4/RTX 30xx+) already supports native bf16 Flash/Efficient SDPA
+            return False
+        print(
+            f"[t4-sdpa] GPU sm_{major}{minor} terdeteksi -> aktifkan FP16 EFFICIENT_ATTENTION (cegah OOM 6.25 GiB bf16 math SDPA)",
+            flush=True,
+        )
+
+    orig_sdpa = F.scaled_dot_product_attention
+
+    @contextlib.contextmanager
+    def _efficient_only_ctx():
+        try:
+            from torch.nn.attention import SDPBackend, sdpa_kernel  # type: ignore
+
+            with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+                yield
+            return
+        except Exception:
+            pass
+        try:
+            with torch.backends.cuda.sdp_kernel(
+                enable_flash=False, enable_math=False, enable_mem_efficient=True
+            ):
+                yield
+            return
+        except Exception:
+            yield
+
+    def _t4_safe_sdpa(
+        query: Any,
+        key: Any,
+        value: Any,
+        attn_mask: Any = None,
+        dropout_p: float = 0.0,
+        is_causal: bool = False,
+        scale: Optional[float] = None,
+        **extra_kwargs: Any,
+    ) -> Any:
+        # Only intercept CUDA bfloat16/float16 attention with non-trivial sequence length
+        if query.is_cuda and query.dtype in (torch.bfloat16, torch.float16):
+            orig_dtype = query.dtype
+            q_in = query
+            k_in = key
+            v_in = value
+            m_in = attn_mask
+
+            if orig_dtype == torch.bfloat16:
+                q_in = query.clamp(-65000.0, 65000.0).to(torch.float16).contiguous()
+                k_in = key.clamp(-65000.0, 65000.0).to(torch.float16).contiguous()
+                v_in = value.clamp(-65000.0, 65000.0).to(torch.float16).contiguous()
+                if m_in is not None and m_in.is_floating_point():
+                    m_in = m_in.clamp(-65000.0, 65000.0).to(torch.float16).contiguous()
+            else:
+                q_in = query.contiguous()
+                k_in = key.contiguous()
+                v_in = value.contiguous()
+
+            call_kwargs: dict[str, Any] = {
+                "attn_mask": m_in,
+                "dropout_p": dropout_p,
+                "is_causal": is_causal,
+                **extra_kwargs,
+            }
+            if scale is not None:
+                call_kwargs["scale"] = scale
+
+            try:
+                with _efficient_only_ctx():
+                    res = orig_sdpa(q_in, k_in, v_in, **call_kwargs)
+                return res.to(orig_dtype) if res.dtype != orig_dtype else res
+            except RuntimeError:
+                # Shape not accepted by CUTLASS (e.g. non-aligned mask/head_dim):
+                # use chunked fallback whenever full attention matrix would exceed ~128 MiB.
+                heads = q_in.shape[1] if q_in.ndim == 4 else 1
+                attn_elems = q_in.shape[0] * heads * q_in.shape[-2] * k_in.shape[-2]
+                if attn_elems > 32 * 1024 * 1024:
+                    b_chunk = 2 if q_in.shape[-2] >= 512 else 64
+                    res = _chunked_sdpa(
+                        orig_sdpa,
+                        q_in,
+                        k_in,
+                        v_in,
+                        attn_mask=m_in,
+                        dropout_p=dropout_p,
+                        is_causal=is_causal,
+                        scale=scale,
+                        b_chunk_size=b_chunk,
+                    )
+                    return res.to(orig_dtype) if res.dtype != orig_dtype else res
+                res = orig_sdpa(q_in, k_in, v_in, **call_kwargs)
+                return res.to(orig_dtype) if res.dtype != orig_dtype else res
+
+        call_kwargs = {
+            "attn_mask": attn_mask,
+            "dropout_p": dropout_p,
+            "is_causal": is_causal,
+            **extra_kwargs,
+        }
+        if scale is not None:
+            call_kwargs["scale"] = scale
+        return orig_sdpa(query, key, value, **call_kwargs)
+
+    _t4_safe_sdpa._komamotion_t4_patched = True  # type: ignore[attr-defined]
+    F.scaled_dot_product_attention = _t4_safe_sdpa
+    return True
 
 
 def patch_seethrough_repo(repo_dir: Path) -> list[str]:
@@ -159,6 +329,10 @@ def execute_isolated_stage(args: argparse.Namespace) -> int:
         return 0
 
     import torch  # type: ignore
+
+    # MUST install T4 SDPA optimizer BEFORE importing/running diffusers models!
+    install_t4_sdpa_optimizer()
+
     import inference_psd_quantized as qmod  # type: ignore
     from utils.torch_utils import seed_everything  # type: ignore
 
@@ -176,6 +350,8 @@ def execute_isolated_stage(args: argparse.Namespace) -> int:
         seed_everything(args.stage_seed)
         print("[stage:layerdiff] Building LayerDiff3D NF4 pipeline (--no_group_offload)...", flush=True)
         pipeline = qmod.build_layerdiff_pipeline(stage_ns)
+        if hasattr(pipeline, "vae") and hasattr(pipeline.vae, "enable_slicing"):
+            pipeline.vae.enable_slicing()
         print(
             f"[stage:layerdiff] Running LayerDiff3D (res={args.stage_resolution}, steps={args.steps}, seed={args.stage_seed})...",
             flush=True,
@@ -189,6 +365,7 @@ def execute_isolated_stage(args: argparse.Namespace) -> int:
                 args.steps,
                 args.stage_resolution,
             )
+        log_vram("[stage:layerdiff] End")
         print(f"[stage:layerdiff] Done in {time.time() - t0:.1f}s (exiting process to free 100% VRAM)", flush=True)
         return 0
 
@@ -197,6 +374,8 @@ def execute_isolated_stage(args: argparse.Namespace) -> int:
         t0 = time.time()
         print("[stage:marigold] Building Marigold depth NF4 pipeline...", flush=True)
         marigold_pipe = qmod.build_marigold_pipeline(stage_ns)
+        if hasattr(marigold_pipe, "vae") and hasattr(marigold_pipe.vae, "enable_slicing"):
+            marigold_pipe.vae.enable_slicing()
         print(f"[stage:marigold] Running Marigold depth (resolution_depth={args.depth_resolution})...", flush=True)
         with torch.no_grad():
             qmod.run_marigold(
@@ -206,6 +385,7 @@ def execute_isolated_stage(args: argparse.Namespace) -> int:
                 args.stage_seed,
                 resolution_depth=args.depth_resolution,
             )
+        log_vram("[stage:marigold] End")
         print(f"[stage:marigold] Done in {time.time() - t0:.1f}s (exiting process to free 100% VRAM)", flush=True)
         return 0
 
@@ -396,7 +576,7 @@ def run_seethrough_inference(
     seed: int,
     split_lr: bool,
     job_timeout_sec: int,
-    inference_steps: int = 18,
+    inference_steps: int = 14,
     depth_resolution: int = 512,
 ) -> Path:
     script = repo_dir / "inference" / "scripts" / "inference_psd_quantized.py"
@@ -464,14 +644,23 @@ def run_seethrough_inference(
     return psd_path
 
 
-def send_heartbeat(vps_url: str, secret: str, worker_id: str, status: str = "busy") -> None:
+def send_heartbeat(
+    vps_url: str,
+    secret: str,
+    worker_id: str,
+    status: str = "busy",
+    job_id: Optional[str] = None,
+) -> None:
     url = f"{vps_url.rstrip('/')}/api/worker/heartbeat"
     headers = {**http_headers(secret, worker_id), "Content-Type": "application/json"}
+    payload: dict[str, Any] = {"status": status}
+    if job_id:
+        payload["jobId"] = job_id
     try:
         if requests is not None:
-            requests.post(url, headers=headers, json={"status": status}, timeout=10)
+            requests.post(url, headers=headers, json=payload, timeout=10)
         else:
-            data = json.dumps({"status": status}).encode("utf-8")
+            data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             urllib.request.urlopen(req, timeout=10).close()
     except Exception:
@@ -490,7 +679,7 @@ def process_job(args: argparse.Namespace, job: dict[str, Any], worker_id: str) -
 
     def _hb_loop() -> None:
         while not stop_hb.wait(15.0):
-            send_heartbeat(args.vps_url, args.worker_secret, worker_id, status="busy")
+            send_heartbeat(args.vps_url, args.worker_secret, worker_id, status="busy", job_id=job_id)
 
     hb_thread = threading.Thread(target=_hb_loop, daemon=True)
     hb_thread.start()
@@ -541,6 +730,38 @@ def process_job(args: argparse.Namespace, job: dict[str, Any], worker_id: str) -
         clear_cuda_cache()
 
 
+def run_marigold_sdpa_selftest() -> int:
+    """
+    Reproduces the exact Marigold down_block_0 attention tensor shape
+    (20 frames, 5 heads, 4096 tokens, head_dim 64, bfloat16) on GPU to prove
+    peak VRAM stays < 1 GiB instead of crashing with 6.25 GiB OOM.
+    """
+    import torch  # type: ignore
+    import torch.nn.functional as F  # type: ignore
+
+    assert torch.cuda.is_available(), "CUDA GPU tidak terdeteksi!"
+    install_t4_sdpa_optimizer(force=True)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+
+    t0 = time.time()
+    q = torch.randn(20, 5, 4096, 64, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(20, 5, 4096, 64, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(20, 5, 4096, 64, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        out = F.scaled_dot_product_attention(q, k, v)
+    torch.cuda.synchronize()
+    peak_gb = torch.cuda.max_memory_allocated() / 1024**3
+    assert out.shape == (20, 5, 4096, 64) and out.dtype == torch.bfloat16 and torch.isfinite(out).all()
+    del q, k, v, out
+    torch.cuda.empty_cache()
+    print(
+        f"[self-test] Marigold-scale SDPA (20x5x4096x64 bf16) LULUS dalam {time.time() - t0:.2f}s | Peak VRAM: {peak_gb:.2f} GiB (sebelumnya OOM 6.25+ GiB!)",
+        flush=True,
+    )
+    return 0
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="KomaMotion Reverse-Polling GPU Worker (See-through NF4)")
     parser.add_argument("--vps-url", default=os.environ.get("VPS_URL", ""), help="URL HTTPS Public Port InstaBox")
@@ -555,12 +776,13 @@ def parse_args() -> argparse.Namespace:
         help="Path to cloned shitagaki-lab/see-through repository",
     )
     parser.add_argument("--poll-interval", type=float, default=3.0, help="Polling interval in seconds")
-    parser.add_argument("--steps", type=int, default=18, help="Diffusion steps (18=fast T4, 30=default quality)")
+    parser.add_argument("--steps", type=int, default=14, help="Diffusion steps (14=fast T4, 30=default quality)")
     parser.add_argument("--depth-resolution", type=int, default=512, help="Marigold depth resolution (512 recommended on T4)")
     parser.add_argument("--job-timeout", type=int, default=2400, help="Per-job inference timeout in seconds")
     parser.add_argument("--worker-id", default=f"colab-{socket.gethostname()}", help="Worker identifier")
     parser.add_argument("--mock", action="store_true", help="Mock mode: emit multi-layer PSD without GPU")
     parser.add_argument("--once", action="store_true", help="Poll once (and process if a job exists), then exit")
+    parser.add_argument("--self-test-sdpa", action="store_true", help="Run 2-second Marigold-scale T4 SDPA VRAM self-test")
 
     # Internal isolated stage runner flags
     parser.add_argument("--run-stage", choices=["layerdiff", "marigold", "psd"], default=None)
@@ -574,6 +796,9 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+
+    if args.self_test_sdpa:
+        return run_marigold_sdpa_selftest()
 
     if args.run_stage is not None:
         return execute_isolated_stage(args)

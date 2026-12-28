@@ -7,6 +7,7 @@ import multer from 'multer'
 import { paths } from '../config.js'
 import {
   createJob,
+  failOrphanedColabProcessingJobs,
   getJobById,
   getQueuePosition,
   getQueueStats,
@@ -72,6 +73,7 @@ function serializeJob(job: JobRow) {
 export const jobsRouter = Router()
 
 jobsRouter.get('/status', (_req, res) => {
+  failOrphanedColabProcessingJobs(new Date(Date.now() - 90_000).toISOString())
   const { online, lastHeartbeat } = isColabWorkerOnline()
   const stats = getQueueStats()
   res.json({
