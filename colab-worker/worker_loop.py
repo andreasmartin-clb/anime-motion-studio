@@ -95,10 +95,16 @@ def patch_seethrough_repo(repo_dir: Path) -> list[str]:
     quant_script = repo_dir / "inference" / "scripts" / "inference_psd_quantized.py"
     if quant_script.exists():
         txt = quant_script.read_text(encoding="utf-8")
-        marker = "# Head pass"
-        patch_snip = "    torch.cuda.empty_cache()\n    # Head pass"
-        if marker in txt and patch_snip not in txt:
-            quant_script.write_text(txt.replace(marker, patch_snip, 1), encoding="utf-8")
+        # Auto-heal previous 8-space indent bug if repo already existed in Colab
+        broken_snip = "        torch.cuda.empty_cache()\n    # Head pass"
+        fixed_snip = "    torch.cuda.empty_cache()\n    # Head pass"
+        if broken_snip in txt:
+            txt = txt.replace(broken_snip, fixed_snip)
+            quant_script.write_text(txt, encoding="utf-8")
+            applied.append("heal_head_pass_indent")
+        elif fixed_snip not in txt and "    # Head pass" in txt:
+            txt = txt.replace("    # Head pass", fixed_snip, 1)
+            quant_script.write_text(txt, encoding="utf-8")
             applied.append("clear_cache_before_head_pass")
 
     return applied
