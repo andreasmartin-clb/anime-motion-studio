@@ -551,18 +551,43 @@ export function UploadWorkspace() {
             <div className="rounded-2xl border border-white/10 bg-[#111214] p-4 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono text-zinc-400">Job #{activeJob.id.slice(0, 8)}</span>
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-semibold ${
-                    activeJob.status === 'done'
-                      ? 'bg-emerald-500/15 text-emerald-300'
-                      : activeJob.status === 'failed'
-                        ? 'bg-red-500/15 text-red-300'
-                        : 'bg-amber-500/15 text-amber-300'
-                  }`}
-                >
-                  {activeJob.status === 'done' && <CheckCircle2 className="h-3.5 w-3.5" />}
-                  {activeJob.status.toUpperCase()}
-                </span>
+                <div className="flex items-center gap-2">
+                  {(activeJob.status === 'queued' || activeJob.status === 'processing') && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const res = await fetch(`/api/jobs/${encodeURIComponent(activeJob.id)}/cancel`, {
+                            method: 'POST',
+                          })
+                          if (res.ok) {
+                            const updated = (await res.json()) as SplitJobInfo
+                            setActiveJob(updated)
+                          } else {
+                            setActiveJob(null)
+                          }
+                        } catch {
+                          setActiveJob(null)
+                        }
+                      }}
+                      className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11px] font-semibold text-red-200 hover:bg-red-500/20"
+                    >
+                      Batalkan
+                    </button>
+                  )}
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-semibold ${
+                      activeJob.status === 'done'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : activeJob.status === 'failed'
+                          ? 'bg-red-500/15 text-red-300'
+                          : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {activeJob.status === 'done' && <CheckCircle2 className="h-3.5 w-3.5" />}
+                    {activeJob.status.toUpperCase()}
+                  </span>
+                </div>
               </div>
               <p className="mt-2 text-[#9BA1AE]">
                 Provider:{' '}

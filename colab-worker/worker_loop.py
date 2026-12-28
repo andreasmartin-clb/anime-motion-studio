@@ -302,6 +302,7 @@ def run_seethrough_inference(
     seed: int,
     split_lr: bool,
     job_timeout_sec: int,
+    inference_steps: int = 18,
 ) -> Path:
     script = repo_dir / "inference" / "scripts" / "inference_psd_quantized.py"
     if not script.exists():
@@ -317,6 +318,7 @@ def run_seethrough_inference(
     # Always pass `--no_group_offload` with NF4! Diffusers group offload crashes bitsandbytes
     # 4-bit CLIP/UNet with `CUBLAS_STATUS_ALLOC_FAILED` / illegal memory access.
     # Without group offload, NF4 peaks at ~6.7 GB VRAM (fits easily on Colab T4 15 GB).
+    # 18 DPM-Solver++ steps + 512 depth resolution runs ~2x faster on T4 with sharp layers.
     cmd = [
         sys.executable,
         "-u",
@@ -329,7 +331,9 @@ def run_seethrough_inference(
         "--resolution",
         str(resolution),
         "--resolution_depth",
-        "768",
+        "512",
+        "--num_inference_steps",
+        str(inference_steps),
         "--seed",
         str(seed),
         "--quant_mode",
@@ -364,13 +368,38 @@ def run_seethrough_inference(
     return psd_path
 
 
+def send_heartbeat(vps_url: str, secret: str, worker_id: str, status: str = "busy") -> None:
+    url = f"{vps_url.rstrip('/')}/api/worker/heartbeat"
+    headers = {**http_headers(secret, worker_id), "Content-Type": "application/json"}
+    try:
+        if requests is not None:
+            requests.post(url, headers=headers, json={"status": status}, timeout=10)
+        else:
+            data = json.dumps({"status": status}).encode("utf-8")
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            urllib.request.urlopen(req, timeout=10).close()
+    except Exception:
+        pass
+
+
 def process_job(args: argparse.Namespace, job: dict[str, Any], worker_id: str) -> None:
+    import threading
+
     job_id = str(job["id"])
     resolution = int(job.get("resolution", 768))
     seed = int(job.get("seed", 42))
     split_lr = bool(job.get("splitLr", True))
     input_url = str(job["inputUrl"])
     input_filename = str(job.get("inputFilename") or f"{job_id}.png")
+
+    stop_hb = threading.Event()
+
+    def _hb_loop() -> None:
+        while not stop_hb.wait(15.0):
+            send_heartbeat(args.vps_url, args.worker_secret, worker_id, status="busy")
+
+    hb_thread = threading.Thread(target=_hb_loop, daemon=True)
+    hb_thread.start()
 
     work_dir = Path(tempfile.mkdtemp(prefix=f"seethrough_{job_id[:8]}_"))
     try:
@@ -379,7 +408,7 @@ def process_job(args: argparse.Namespace, job: dict[str, Any], worker_id: str) -
         out_dir.mkdir(parents=True, exist_ok=True)
 
         print(
-            f"[worker] claimed job {job_id} (res={resolution}, seed={seed}, split_lr={split_lr})",
+            f"[worker] claimed job {job_id} (res={resolution}, steps={args.steps}, seed={seed}, split_lr={split_lr})",
             flush=True,
         )
         download_input_image(args.vps_url, input_url, args.worker_secret, worker_id, input_path)
@@ -397,6 +426,7 @@ def process_job(args: argparse.Namespace, job: dict[str, Any], worker_id: str) -
                 seed=seed,
                 split_lr=split_lr,
                 job_timeout_sec=args.job_timeout,
+                inference_steps=args.steps,
             )
 
         print(f"[worker] uploading PSD ({psd_path.stat().st_size} bytes) for job {job_id}", flush=True)
@@ -411,6 +441,7 @@ def process_job(args: argparse.Namespace, job: dict[str, Any], worker_id: str) -
         print(f"[worker] ERROR on job {job_id}: {msg}", flush=True)
         report_job_failure(args.vps_url, job_id, msg, args.worker_secret, worker_id)
     finally:
+        stop_hb.set()
         shutil.rmtree(work_dir, ignore_errors=True)
         clear_cuda_cache()
 
@@ -429,7 +460,8 @@ def parse_args() -> argparse.Namespace:
         help="Path to cloned shitagaki-lab/see-through repository",
     )
     parser.add_argument("--poll-interval", type=float, default=3.0, help="Polling interval in seconds")
-    parser.add_argument("--job-timeout", type=int, default=900, help="Per-job inference timeout in seconds")
+    parser.add_argument("--steps", type=int, default=18, help="Diffusion steps (18=fast T4, 30=default quality)")
+    parser.add_argument("--job-timeout", type=int, default=1500, help="Per-job inference timeout in seconds")
     parser.add_argument("--worker-id", default=f"colab-{socket.gethostname()}", help="Worker identifier")
     parser.add_argument("--mock", action="store_true", help="Mock mode: emit multi-layer PSD without GPU")
     parser.add_argument("--once", action="store_true", help="Poll once (and process if a job exists), then exit")

@@ -50,9 +50,28 @@ export async function runHfSpaceFallback(job: JobRow, userHfToken?: string): Pro
       )
     }
 
+    const withTimeout = <T>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`${label} timeout setelah ${Math.round(ms / 1000)} detik.`)), ms)
+        promise.then(
+          (v) => {
+            clearTimeout(timer)
+            resolve(v)
+          },
+          (e) => {
+            clearTimeout(timer)
+            reject(e)
+          }
+        )
+      })
+
     const token = (userHfToken || config.defaultHfToken || '').trim()
     const connectOpts = token ? { hf_token: token as `hf_${string}` } : undefined
-    const client = await Client.connect(config.hfSpaceId, connectOpts)
+    const client = await withTimeout<Client>(
+      Client.connect(config.hfSpaceId, connectOpts),
+      45_000,
+      'Koneksi HF Space'
+    )
 
     const imageBuffer = fs.readFileSync(job.input_path)
     const ext = path.extname(job.input_path).toLowerCase()
@@ -78,15 +97,18 @@ export async function runHfSpaceFallback(job: JobRow, userHfToken?: string): Pro
 
     let result: unknown
     try {
-      result = await client.predict(endpointName, [
-        imageBlob,
-        safeResolution,
-        job.seed,
-        Boolean(job.split_lr),
-      ])
+      result = await withTimeout(
+        client.predict(endpointName, [imageBlob, safeResolution, job.seed, Boolean(job.split_lr)]),
+        180_000,
+        'Antrean HF Space ZeroGPU'
+      )
     } catch {
       // Retry with minimal single-image signature if Space uses simplified inputs
-      result = await client.predict(endpointName, [imageBlob])
+      result = await withTimeout(
+        client.predict(endpointName, [imageBlob]),
+        180_000,
+        'Antrean HF Space ZeroGPU'
+      )
     }
 
     const psdUrl = extractFileUrl((result as { data?: unknown })?.data ?? result)

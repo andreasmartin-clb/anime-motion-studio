@@ -41,6 +41,13 @@ const psdUpload = multer({
 export const workerRouter = Router()
 workerRouter.use(verifyWorkerSecret)
 
+workerRouter.post('/heartbeat', (req, res) => {
+  const workerId = String(req.header('X-Worker-Id') || 'colab-t4-default').slice(0, 64)
+  const status = typeof req.body?.status === 'string' ? req.body.status.slice(0, 32) : 'busy'
+  recordWorkerHeartbeat(workerId, status)
+  res.json({ ok: true, workerId, status })
+})
+
 workerRouter.get('/next-job', (req, res) => {
   const workerId = String(req.header('X-Worker-Id') || 'colab-t4-default').slice(0, 64)
   recordWorkerHeartbeat(workerId, 'online')

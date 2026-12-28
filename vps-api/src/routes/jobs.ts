@@ -11,6 +11,7 @@ import {
   getQueuePosition,
   getQueueStats,
   isColabWorkerOnline,
+  markJobFailed,
   type JobRow,
 } from '../db.js'
 import { runHfSpaceFallback } from '../providers/hfFallback.js'
@@ -152,4 +153,17 @@ jobsRouter.get('/jobs/:id/psd', (req, res) => {
   res.setHeader('Content-Type', 'image/vnd.adobe.photoshop')
   res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`)
   fs.createReadStream(job.output_psd_path).pipe(res)
+})
+
+jobsRouter.post('/jobs/:id/cancel', (req, res) => {
+  const job = getJobById(req.params.id)
+  if (!job) {
+    res.status(404).json({ error: 'Job tidak ditemukan.' })
+    return
+  }
+  if (job.status === 'queued' || job.status === 'processing') {
+    markJobFailed(job.id, 'Dibatalkan oleh pengguna.')
+  }
+  const updated = getJobById(job.id)!
+  res.json(serializeJob(updated))
 })

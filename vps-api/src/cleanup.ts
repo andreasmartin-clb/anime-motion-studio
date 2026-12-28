@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { config, paths } from './config.js'
-import { deleteJobRecord, listExpiredJobs } from './db.js'
+import { deleteJobRecord, failStaleProcessingJobs, listExpiredJobs } from './db.js'
 
 interface FileEntry {
   fullPath: string
@@ -47,6 +47,8 @@ export function runTempCleanup(): {
   const now = Date.now()
   const cutoffMs = now - config.tempTtlMs
   const cutoffIso = new Date(cutoffMs).toISOString()
+  const staleProcessingCutoffIso = new Date(now - 25 * 60 * 1000).toISOString()
+  failStaleProcessingJobs(staleProcessingCutoffIso)
 
   let expiredFilesRemoved = 0
   let capFilesRemoved = 0

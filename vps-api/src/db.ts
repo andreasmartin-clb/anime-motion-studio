@@ -180,6 +180,17 @@ export function listExpiredJobs(cutoffIso: string): JobRow[] {
     .all(cutoffIso) as JobRow[]
 }
 
+export function failStaleProcessingJobs(cutoffIso: string): number {
+  const now = new Date().toISOString()
+  const info = db
+    .prepare(
+      `UPDATE jobs SET status = 'failed', error_message = 'Job kedaluwarsa / worker terputus saat memproses. Silakan unggah ulang.', updated_at = ?
+       WHERE status = 'processing' AND updated_at < ?`
+    )
+    .run(now, cutoffIso)
+  return info.changes
+}
+
 export function deleteJobRecord(id: string): void {
   db.prepare('DELETE FROM jobs WHERE id = ?').run(id)
 }
