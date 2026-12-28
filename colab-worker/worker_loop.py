@@ -322,9 +322,17 @@ def main() -> int:
         flush=True,
     )
 
+    announced_online = False
     while True:
         try:
             job = poll_next_job(args.vps_url, args.worker_secret, args.worker_id)
+            if not announced_online:
+                announced_online = True
+                print(
+                    f"[worker] TERHUBUNG! GPU T4 ONLINE & standby menunggu gambar. "
+                    f"Biarkan cell ini tetap berjalan, lalu buka {args.vps_url} di tab baru.",
+                    flush=True,
+                )
             if job is not None:
                 process_job(args, job, args.worker_id)
             elif args.once:
