@@ -3,7 +3,8 @@
 Reverse-polling GPU Worker for Google Colab Free (T4 15 GB) -> InstaBox VPS API.
 
 Runs `shitagaki-lab/see-through` NF4 quantized inference (`inference_psd_quantized.py`)
-and optional left/right splitting (`--tblr_split` / `heuristic_partseg.py`).
+with `--no_group_offload` (fixes upstream Issue #52 CUBLAS_STATUS_ALLOC_FAILED crash on
+bitsandbytes 4-bit NF4; peak VRAM is ~6.7 GB, well within Colab T4's 15 GB).
 
 No secrets are hardcoded. Pass credentials via environment variables or CLI flags:
   VPS_URL=https://<instabox-public-url> WORKER_SECRET=<secret> python3 worker_loop.py
@@ -12,8 +13,10 @@ No secrets are hardcoded. Pass credentials via environment variables or CLI flag
 from __future__ import annotations
 
 import argparse
+import collections
 import gc
 import glob
+import json
 import os
 import shutil
 import socket
@@ -22,12 +25,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
-from typing import Any, Optional
-
 import urllib.error
 import urllib.request
-import json
+from pathlib import Path
+from typing import Any, Optional
 
 try:
     import requests
@@ -48,11 +49,106 @@ def clear_cuda_cache() -> None:
         pass
 
 
-def create_valid_mock_psd(output_path: Path) -> None:
-    """Create a minimal valid 1x1 RGB 8-bit PSD file header for mock/offline testing."""
-    # PSD Header (26 bytes): Signature '8BPS', Version 1, 6 zero bytes, Channels 3, Height 1, Width 1, Depth 8, Mode 3 (RGB)
+def patch_seethrough_repo(repo_dir: Path) -> list[str]:
+    """
+    Applies safe, idempotent fixes for known upstream bugs in shitagaki-lab/see-through:
+      1. Issue #46: save_psd passes size=(h, w) instead of size=(w, h) to PSDImage.new
+      2. Issue #55: cluster_inpaint_part checks len(d) instead of len(samples) before KMeans
+      3. Issue #52: clear CUDA cache between LayerDiff body & head passes to keep VRAM low
+      4. Ensure `assets` symlink points to `common/assets`
+    """
+    applied: list[str] = []
+
+    assets_link = repo_dir / "assets"
+    common_assets = repo_dir / "common" / "assets"
+    if not assets_link.exists() and common_assets.exists():
+        try:
+            assets_link.symlink_to(common_assets)
+            applied.append("assets_symlink")
+        except OSError:
+            pass
+
+    io_utils = repo_dir / "common" / "utils" / "io_utils.py"
+    if io_utils.exists():
+        txt = io_utils.read_text(encoding="utf-8")
+        old = "psd_image = PSDImage.new(mode=mode, size=(h, w), depth=8)"
+        new = "psd_image = PSDImage.new(mode=mode, size=(w, h), depth=8)"
+        if old in txt:
+            io_utils.write_text(txt.replace(old, new, 1), encoding="utf-8")
+            applied.append("fix_save_psd_wh_issue46")
+
+    torchcv = repo_dir / "common" / "utils" / "torchcv.py"
+    if torchcv.exists():
+        txt = torchcv.read_text(encoding="utf-8")
+        old_block = (
+            "    if len(d) > max_nsamples:\n"
+            "        shuffle_ids = list(range(len(d)))\n"
+        )
+        new_block = (
+            "    if len(samples) > max_nsamples:\n"
+            "        shuffle_ids = list(range(len(samples)))\n"
+        )
+        if old_block in txt:
+            torchcv.write_text(txt.replace(old_block, new_block, 1), encoding="utf-8")
+            applied.append("fix_kmeans_samples_issue55")
+
+    quant_script = repo_dir / "inference" / "scripts" / "inference_psd_quantized.py"
+    if quant_script.exists():
+        txt = quant_script.read_text(encoding="utf-8")
+        marker = "# Head pass"
+        patch_snip = "    torch.cuda.empty_cache()\n    # Head pass"
+        if marker in txt and patch_snip not in txt:
+            quant_script.write_text(txt.replace(marker, patch_snip, 1), encoding="utf-8")
+            applied.append("clear_cache_before_head_pass")
+
+    return applied
+
+
+def create_valid_mock_psd(output_path: Path, source_image: Optional[Path] = None) -> None:
+    """
+    Create a valid PSD file for mock/offline testing.
+    If `psd_tools` + `Pillow` + `source_image` are available, writes a real multi-layer
+    RGBA PSD (back hair / topwear / head / front hair) matching See-through's `save_psd`
+    format so the browser Layer Inspector & WebGL2 Motion can be tested end-to-end!
+    """
+    if source_image is not None and source_image.exists():
+        try:
+            import numpy as np  # type: ignore
+            from PIL import Image  # type: ignore
+            from psd_tools import PSDImage  # type: ignore
+
+            img = Image.open(source_image).convert("RGBA")
+            # Keep mock PSD reasonably sized for fast verification
+            max_side = 768
+            if max(img.width, img.height) > max_side:
+                scale = max_side / max(img.width, img.height)
+                img = img.resize(
+                    (max(16, int(img.width * scale)), max(16, int(img.height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            w, h = img.size
+            arr = np.array(img)
+
+            # Slice into 4 clean non-empty semantic mock layers for full UI/WebGL verification
+            psd = PSDImage.new(mode="RGBA", size=(w, h), depth=8)
+            bands = [
+                ("back hair", 0, int(h * 0.65), 0, w),
+                ("topwear", int(h * 0.45), h, 0, w),
+                ("head", int(h * 0.05), int(h * 0.50), int(w * 0.15), int(w * 0.85)),
+                ("front hair", 0, int(h * 0.40), int(w * 0.10), int(w * 0.90)),
+            ]
+            for name, y1, y2, x1, x2 in bands:
+                crop = arr[y1:y2, x1:x2].copy()
+                if crop.size == 0:
+                    continue
+                psd.create_pixel_layer(Image.fromarray(crop), name=name, top=y1, left=x1, opacity=255)
+            psd.save(str(output_path))
+            return
+        except Exception:
+            pass
+
+    # Minimal 1x1 RGB 8-bit PSD fallback if psd_tools isn't installed
     header = struct.pack(">4sH6sHIIHH", b"8BPS", 1, b"\x00" * 6, 3, 1, 1, 8, 3)
-    # Color Mode Data (0), Image Resources (0), Layer & Mask Info (0), Image Data (raw RGB 3 bytes)
     body = struct.pack(">IIIH", 0, 0, 0, 0) + b"\xff\x80\x40"
     output_path.write_bytes(header + body)
 
@@ -121,7 +217,6 @@ def upload_psd_result(vps_url: str, job_id: str, psd_path: Path, secret: str, wo
         resp.raise_for_status()
         return
 
-    # Pure stdlib multipart fallback when `requests` is unavailable
     boundary = f"----KomaMotionBoundary{int(time.time() * 1000)}"
     psd_bytes = psd_path.read_bytes()
     body = (
@@ -155,6 +250,44 @@ def report_job_failure(vps_url: str, job_id: str, error_msg: str, secret: str, w
         print(f"[worker] warning: failed reporting failure for {job_id}: {exc}", flush=True)
 
 
+def run_streaming_subprocess(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout_sec: int,
+) -> tuple[int, str]:
+    """Stream subprocess output live to Colab logs while retaining the last 40 lines for error reports."""
+    tail: collections.deque[str] = collections.deque(maxlen=40)
+    start = time.monotonic()
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.rstrip("\r\n")
+            if clean:
+                print(f"  | {clean}", flush=True)
+                tail.append(clean)
+            if time.monotonic() - start > timeout_sec:
+                proc.kill()
+                raise subprocess.TimeoutExpired(cmd, timeout_sec)
+        rc = proc.wait(timeout=max(1, int(timeout_sec - (time.monotonic() - start))))
+    except Exception:
+        proc.kill()
+        raise
+
+    return rc, "\n".join(tail)
+
+
 def run_seethrough_inference(
     repo_dir: Path,
     input_image: Path,
@@ -170,8 +303,17 @@ def run_seethrough_inference(
             f"Script See-through tidak ditemukan di {script}. Pastikan repo shitagaki-lab/see-through sudah di-clone."
         )
 
+    applied = patch_seethrough_repo(repo_dir)
+    if applied:
+        print(f"[worker] applied upstream see-through patches: {', '.join(applied)}", flush=True)
+
+    # IMPORTANT (Upstream Issue #52):
+    # Always pass `--no_group_offload` with NF4! Diffusers group offload crashes bitsandbytes
+    # 4-bit CLIP/UNet with `CUBLAS_STATUS_ALLOC_FAILED` / illegal memory access.
+    # Without group offload, NF4 peaks at ~6.7 GB VRAM (fits easily on Colab T4 15 GB).
     cmd = [
         sys.executable,
+        "-u",
         str(script),
         "--srcp",
         str(input_image),
@@ -180,11 +322,14 @@ def run_seethrough_inference(
         "--save_to_psd",
         "--resolution",
         str(resolution),
+        "--resolution_depth",
+        "768",
         "--seed",
         str(seed),
         "--quant_mode",
         "nf4",
-        "--group_offload",
+        "--no_group_offload",
+        "--no_cpu_offload",
     ]
     if split_lr:
         cmd.append("--tblr_split")
@@ -193,66 +338,22 @@ def run_seethrough_inference(
     extra_paths = [str(repo_dir / "common"), str(repo_dir)]
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = os.pathsep.join(extra_paths + ([existing_pp] if existing_pp else []))
-
-    assets_link = repo_dir / "assets"
-    common_assets = repo_dir / "common" / "assets"
-    if not assets_link.exists() and common_assets.exists():
-        try:
-            assets_link.symlink_to(common_assets)
-        except OSError:
-            pass
+    env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    env["PYTHONUNBUFFERED"] = "1"
 
     print(f"[worker] running: {' '.join(cmd)}", flush=True)
-    proc = subprocess.run(
-        cmd,
-        cwd=str(repo_dir),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=job_timeout_sec,
-    )
+    rc, tail = run_streaming_subprocess(cmd, cwd=repo_dir, env=env, timeout_sec=job_timeout_sec)
 
-    if proc.returncode != 0:
-        combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
-        if "OutOfMemoryError" in combined or "CUDA out of memory" in combined:
+    if rc != 0:
+        if "OutOfMemoryError" in tail or "CUDA out of memory" in tail:
             raise RuntimeError(
                 "GPU Colab T4 kehabisan VRAM (CUDA OOM). Coba turunkan resolusi ke 768px lalu ulangi."
             )
-        tail = "\n".join(combined.strip().splitlines()[-12:])
-        raise RuntimeError(f"See-through inference gagal (exit {proc.returncode}): {tail}")
+        raise RuntimeError(f"See-through inference gagal (exit {rc}): {tail[-750:]}")
 
     psd_path = find_generated_psd(save_dir)
     if psd_path is None:
         raise RuntimeError("Inference selesai tetapi file .psd output tidak ditemukan.")
-
-    # Optional heuristic_partseg pass if left-right split was requested and script is available
-    partseg_script = repo_dir / "inference" / "scripts" / "heuristic_partseg.py"
-    if split_lr and partseg_script.exists():
-        partseg_cmd = [
-            sys.executable,
-            str(partseg_script),
-            "seg_wlr",
-            "--srcp",
-            str(psd_path),
-        ]
-        print(f"[worker] running partseg: {' '.join(partseg_cmd)}", flush=True)
-        seg_proc = subprocess.run(
-            partseg_cmd,
-            cwd=str(repo_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if seg_proc.returncode == 0:
-            updated = find_generated_psd(save_dir)
-            if updated is not None:
-                psd_path = updated
-        else:
-            print(
-                f"[worker] heuristic_partseg skipped/warn (exit {seg_proc.returncode}); using base PSD.",
-                flush=True,
-            )
 
     return psd_path
 
@@ -271,13 +372,16 @@ def process_job(args: argparse.Namespace, job: dict[str, Any], worker_id: str) -
         out_dir = work_dir / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        print(f"[worker] claimed job {job_id} (res={resolution}, seed={seed}, split_lr={split_lr})", flush=True)
+        print(
+            f"[worker] claimed job {job_id} (res={resolution}, seed={seed}, split_lr={split_lr})",
+            flush=True,
+        )
         download_input_image(args.vps_url, input_url, args.worker_secret, worker_id, input_path)
 
         if args.mock:
             time.sleep(0.2)
             psd_path = out_dir / f"{job_id}.psd"
-            create_valid_mock_psd(psd_path)
+            create_valid_mock_psd(psd_path, source_image=input_path)
         else:
             psd_path = run_seethrough_inference(
                 repo_dir=Path(args.seethrough_dir),
@@ -321,7 +425,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--poll-interval", type=float, default=3.0, help="Polling interval in seconds")
     parser.add_argument("--job-timeout", type=int, default=900, help="Per-job inference timeout in seconds")
     parser.add_argument("--worker-id", default=f"colab-{socket.gethostname()}", help="Worker identifier")
-    parser.add_argument("--mock", action="store_true", help="Mock mode: emit dummy valid PSD without GPU")
+    parser.add_argument("--mock", action="store_true", help="Mock mode: emit multi-layer PSD without GPU")
     parser.add_argument("--once", action="store_true", help="Poll once (and process if a job exists), then exit")
     return parser.parse_args()
 
