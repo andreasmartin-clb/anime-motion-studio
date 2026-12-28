@@ -189,10 +189,24 @@ def run_seethrough_inference(
     if split_lr:
         cmd.append("--tblr_split")
 
+    env = os.environ.copy()
+    extra_paths = [str(repo_dir / "common"), str(repo_dir)]
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(extra_paths + ([existing_pp] if existing_pp else []))
+
+    assets_link = repo_dir / "assets"
+    common_assets = repo_dir / "common" / "assets"
+    if not assets_link.exists() and common_assets.exists():
+        try:
+            assets_link.symlink_to(common_assets)
+        except OSError:
+            pass
+
     print(f"[worker] running: {' '.join(cmd)}", flush=True)
     proc = subprocess.run(
         cmd,
         cwd=str(repo_dir),
+        env=env,
         capture_output=True,
         text=True,
         timeout=job_timeout_sec,
@@ -204,7 +218,7 @@ def run_seethrough_inference(
             raise RuntimeError(
                 "GPU Colab T4 kehabisan VRAM (CUDA OOM). Coba turunkan resolusi ke 768px lalu ulangi."
             )
-        tail = "\n".join(combined.strip().splitlines()[-10:])
+        tail = "\n".join(combined.strip().splitlines()[-12:])
         raise RuntimeError(f"See-through inference gagal (exit {proc.returncode}): {tail}")
 
     psd_path = find_generated_psd(save_dir)
@@ -225,6 +239,7 @@ def run_seethrough_inference(
         seg_proc = subprocess.run(
             partseg_cmd,
             cwd=str(repo_dir),
+            env=env,
             capture_output=True,
             text=True,
             timeout=120,
@@ -304,7 +319,7 @@ def parse_args() -> argparse.Namespace:
         help="Path to cloned shitagaki-lab/see-through repository",
     )
     parser.add_argument("--poll-interval", type=float, default=3.0, help="Polling interval in seconds")
-    parser.add_argument("--job-timeout", type=int, default=420, help="Per-job inference timeout in seconds")
+    parser.add_argument("--job-timeout", type=int, default=900, help="Per-job inference timeout in seconds")
     parser.add_argument("--worker-id", default=f"colab-{socket.gethostname()}", help="Worker identifier")
     parser.add_argument("--mock", action="store_true", help="Mock mode: emit dummy valid PSD without GPU")
     parser.add_argument("--once", action="store_true", help="Poll once (and process if a job exists), then exit")
