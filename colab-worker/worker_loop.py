@@ -2,9 +2,17 @@
 """
 Reverse-polling GPU Worker for Google Colab Free (T4 15 GB) -> InstaBox VPS API.
 
-Runs `shitagaki-lab/see-through` NF4 quantized inference (`inference_psd_quantized.py`)
-with `--no_group_offload` (fixes upstream Issue #52 CUBLAS_STATUS_ALLOC_FAILED crash on
-bitsandbytes 4-bit NF4; peak VRAM is ~6.7 GB, well within Colab T4's 15 GB).
+Architecture:
+  Runs See-through NF4 in 3 ISOLATED OS SUBPROCESSES per job:
+    1. `--run-stage layerdiff`  -> runs LayerDiff3D body + head passes, writes PNGs, EXITS (OS reclaims 100% VRAM!)
+    2. `--run-stage marigold`   -> starts with full ~14.5 GiB free VRAM, runs Marigold depth, writes depth PNGs, EXITS
+    3. `--run-stage psd`        -> pure CPU PSD assembly via `further_extr` -> outputs final `.psd`
+
+  Why 3 subprocesses?
+  In upstream `inference_psd_quantized.py`, `del pipeline; torch.cuda.empty_cache()` leaves
+  ~8-9 GiB of bitsandbytes/diffusers VRAM unreleased in the same Python process, causing
+  Marigold depth to crash with CUDA OOM on 15 GiB Colab T4. Exiting the LayerDiff process
+  before starting Marigold guarantees 100% VRAM reclamation by the NVIDIA driver.
 
 No secrets are hardcoded. Pass credentials via environment variables or CLI flags:
   VPS_URL=https://<instabox-public-url> WORKER_SECRET=<secret> python3 worker_loop.py
@@ -24,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -37,7 +46,7 @@ except ImportError:
 
 
 def clear_cuda_cache() -> None:
-    """Release CUDA & Python memory after every job to prevent T4 15 GB OOM."""
+    """Release CUDA & Python memory."""
     gc.collect()
     try:
         import torch  # type: ignore
@@ -49,12 +58,26 @@ def clear_cuda_cache() -> None:
         pass
 
 
+def log_vram(prefix: str) -> None:
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            free_b, total_b = torch.cuda.mem_get_info()
+            print(
+                f"{prefix} VRAM bebas: {free_b / 1024**3:.2f} / {total_b / 1024**3:.2f} GiB",
+                flush=True,
+            )
+    except Exception:
+        pass
+
+
 def patch_seethrough_repo(repo_dir: Path) -> list[str]:
     """
     Applies safe, idempotent fixes for known upstream bugs in shitagaki-lab/see-through:
       1. Issue #46: save_psd passes size=(h, w) instead of size=(w, h) to PSDImage.new
       2. Issue #55: cluster_inpaint_part checks len(d) instead of len(samples) before KMeans
-      3. Issue #52: clear CUDA cache between LayerDiff body & head passes to keep VRAM low
+      3. Issue #52: clear CUDA cache between LayerDiff body & head passes (and auto-heal old indent)
       4. Ensure `assets` symlink points to `common/assets`
     """
     applied: list[str] = []
@@ -95,7 +118,6 @@ def patch_seethrough_repo(repo_dir: Path) -> list[str]:
     quant_script = repo_dir / "inference" / "scripts" / "inference_psd_quantized.py"
     if quant_script.exists():
         txt = quant_script.read_text(encoding="utf-8")
-        # Auto-heal previous 8-space indent bug if repo already existed in Colab
         broken_snip = "        torch.cuda.empty_cache()\n    # Head pass"
         fixed_snip = "    torch.cuda.empty_cache()\n    # Head pass"
         if broken_snip in txt:
@@ -110,13 +132,88 @@ def patch_seethrough_repo(repo_dir: Path) -> list[str]:
     return applied
 
 
+def execute_isolated_stage(args: argparse.Namespace) -> int:
+    """
+    Internal stage entrypoint (`--run-stage layerdiff|marigold|psd`).
+    Runs inside its own dedicated OS subprocess so all GPU VRAM is 100% released on exit.
+    """
+    repo_dir = Path(args.seethrough_dir).resolve()
+    sys.path.insert(0, str(repo_dir / "common"))
+    sys.path.insert(0, str(repo_dir / "inference" / "scripts"))
+    sys.path.insert(0, str(repo_dir))
+    os.chdir(str(repo_dir))
+
+    stage = args.run_stage
+    srcp = args.stage_srcp
+    save_dir = args.stage_save_dir
+    srcname = os.path.basename(os.path.splitext(srcp)[0])
+    saved = os.path.join(save_dir, srcname)
+
+    if stage == "psd":
+        print(f"[stage:psd] Assembling layered PSD from {saved} (split_lr={args.stage_split_lr})...", flush=True)
+        from utils.inference_utils import further_extr  # type: ignore
+
+        t0 = time.time()
+        further_extr(saved, rotate=False, save_to_psd=True, tblr_split=args.stage_split_lr)
+        print(f"[stage:psd] Done in {time.time() - t0:.1f}s", flush=True)
+        return 0
+
+    import torch  # type: ignore
+    import inference_psd_quantized as qmod  # type: ignore
+    from utils.torch_utils import seed_everything  # type: ignore
+
+    stage_ns = argparse.Namespace(
+        quant_mode="nf4",
+        repo_id_layerdiff="24yearsold/seethroughv0.0.2_layerdiff3d_nf4",
+        repo_id_depth="24yearsold/seethroughv0.0.1_marigold_nf4",
+        cpu_offload=False,
+        group_offload=False,
+    )
+
+    if stage == "layerdiff":
+        log_vram("[stage:layerdiff] Start")
+        t0 = time.time()
+        seed_everything(args.stage_seed)
+        print("[stage:layerdiff] Building LayerDiff3D NF4 pipeline (--no_group_offload)...", flush=True)
+        pipeline = qmod.build_layerdiff_pipeline(stage_ns)
+        print(
+            f"[stage:layerdiff] Running LayerDiff3D (res={args.stage_resolution}, steps={args.steps}, seed={args.stage_seed})...",
+            flush=True,
+        )
+        with torch.no_grad():
+            qmod.run_layerdiff(
+                pipeline,
+                srcp,
+                save_dir,
+                args.stage_seed,
+                args.steps,
+                args.stage_resolution,
+            )
+        print(f"[stage:layerdiff] Done in {time.time() - t0:.1f}s (exiting process to free 100% VRAM)", flush=True)
+        return 0
+
+    if stage == "marigold":
+        log_vram("[stage:marigold] Start")
+        t0 = time.time()
+        print("[stage:marigold] Building Marigold depth NF4 pipeline...", flush=True)
+        marigold_pipe = qmod.build_marigold_pipeline(stage_ns)
+        print(f"[stage:marigold] Running Marigold depth (resolution_depth={args.depth_resolution})...", flush=True)
+        with torch.no_grad():
+            qmod.run_marigold(
+                marigold_pipe,
+                srcp,
+                save_dir,
+                args.stage_seed,
+                resolution_depth=args.depth_resolution,
+            )
+        print(f"[stage:marigold] Done in {time.time() - t0:.1f}s (exiting process to free 100% VRAM)", flush=True)
+        return 0
+
+    raise ValueError(f"Unknown stage: {stage}")
+
+
 def create_valid_mock_psd(output_path: Path, source_image: Optional[Path] = None) -> None:
-    """
-    Create a valid PSD file for mock/offline testing.
-    If `psd_tools` + `Pillow` + `source_image` are available, writes a real multi-layer
-    RGBA PSD (back hair / topwear / head / front hair) matching See-through's `save_psd`
-    format so the browser Layer Inspector & WebGL2 Motion can be tested end-to-end!
-    """
+    """Create a valid PSD file for mock/offline testing."""
     if source_image is not None and source_image.exists():
         try:
             import numpy as np  # type: ignore
@@ -124,7 +221,6 @@ def create_valid_mock_psd(output_path: Path, source_image: Optional[Path] = None
             from psd_tools import PSDImage  # type: ignore
 
             img = Image.open(source_image).convert("RGBA")
-            # Keep mock PSD reasonably sized for fast verification
             max_side = 768
             if max(img.width, img.height) > max_side:
                 scale = max_side / max(img.width, img.height)
@@ -135,7 +231,6 @@ def create_valid_mock_psd(output_path: Path, source_image: Optional[Path] = None
             w, h = img.size
             arr = np.array(img)
 
-            # Slice into 4 clean non-empty semantic mock layers for full UI/WebGL verification
             psd = PSDImage.new(mode="RGBA", size=(w, h), depth=8)
             bands = [
                 ("back hair", 0, int(h * 0.65), 0, w),
@@ -153,7 +248,6 @@ def create_valid_mock_psd(output_path: Path, source_image: Optional[Path] = None
         except Exception:
             pass
 
-    # Minimal 1x1 RGB 8-bit PSD fallback if psd_tools isn't installed
     header = struct.pack(">4sH6sHIIHH", b"8BPS", 1, b"\x00" * 6, 3, 1, 1, 8, 3)
     body = struct.pack(">IIIH", 0, 0, 0, 0) + b"\xff\x80\x40"
     output_path.write_bytes(header + body)
@@ -303,6 +397,7 @@ def run_seethrough_inference(
     split_lr: bool,
     job_timeout_sec: int,
     inference_steps: int = 18,
+    depth_resolution: int = 512,
 ) -> Path:
     script = repo_dir / "inference" / "scripts" / "inference_psd_quantized.py"
     if not script.exists():
@@ -314,36 +409,6 @@ def run_seethrough_inference(
     if applied:
         print(f"[worker] applied upstream see-through patches: {', '.join(applied)}", flush=True)
 
-    # IMPORTANT (Upstream Issue #52):
-    # Always pass `--no_group_offload` with NF4! Diffusers group offload crashes bitsandbytes
-    # 4-bit CLIP/UNet with `CUBLAS_STATUS_ALLOC_FAILED` / illegal memory access.
-    # Without group offload, NF4 peaks at ~6.7 GB VRAM (fits easily on Colab T4 15 GB).
-    # 18 DPM-Solver++ steps + 512 depth resolution runs ~2x faster on T4 with sharp layers.
-    cmd = [
-        sys.executable,
-        "-u",
-        str(script),
-        "--srcp",
-        str(input_image),
-        "--save_dir",
-        str(save_dir),
-        "--save_to_psd",
-        "--resolution",
-        str(resolution),
-        "--resolution_depth",
-        "512",
-        "--num_inference_steps",
-        str(inference_steps),
-        "--seed",
-        str(seed),
-        "--quant_mode",
-        "nf4",
-        "--no_group_offload",
-        "--no_cpu_offload",
-    ]
-    if split_lr:
-        cmd.append("--tblr_split")
-
     env = os.environ.copy()
     extra_paths = [str(repo_dir / "common"), str(repo_dir)]
     existing_pp = env.get("PYTHONPATH", "")
@@ -351,19 +416,50 @@ def run_seethrough_inference(
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     env["PYTHONUNBUFFERED"] = "1"
 
-    print(f"[worker] running: {' '.join(cmd)}", flush=True)
-    rc, tail = run_streaming_subprocess(cmd, cwd=repo_dir, env=env, timeout_sec=job_timeout_sec)
+    self_script = str(Path(__file__).resolve())
+    stages: list[tuple[str, int]] = [
+        ("layerdiff", max(600, int(job_timeout_sec * 0.78))),
+        ("marigold", max(300, int(job_timeout_sec * 0.17))),
+        ("psd", 300),
+    ]
 
-    if rc != 0:
-        if "OutOfMemoryError" in tail or "CUDA out of memory" in tail:
-            raise RuntimeError(
-                "GPU Colab T4 kehabisan VRAM (CUDA OOM). Coba turunkan resolusi ke 768px lalu ulangi."
-            )
-        raise RuntimeError(f"See-through inference gagal (exit {rc}): {tail[-750:]}")
+    for stage_name, stage_timeout in stages:
+        cmd = [
+            sys.executable,
+            "-u",
+            self_script,
+            "--run-stage",
+            stage_name,
+            "--seethrough-dir",
+            str(repo_dir),
+            "--stage-srcp",
+            str(input_image),
+            "--stage-save-dir",
+            str(save_dir),
+            "--stage-resolution",
+            str(resolution),
+            "--depth-resolution",
+            str(depth_resolution),
+            "--steps",
+            str(inference_steps),
+            "--stage-seed",
+            str(seed),
+        ]
+        if split_lr:
+            cmd.append("--stage-split-lr")
+
+        print(f"[worker] === STAGE {stage_name.upper()} (isolated subprocess) ===", flush=True)
+        rc, tail = run_streaming_subprocess(cmd, cwd=repo_dir, env=env, timeout_sec=stage_timeout)
+        if rc != 0:
+            if "OutOfMemoryError" in tail or "CUDA out of memory" in tail:
+                raise RuntimeError(
+                    f"CUDA OOM pada tahap {stage_name} (res={resolution}, depth={depth_resolution}). Detail: {tail[-350:]}"
+                )
+            raise RuntimeError(f"See-through tahap {stage_name} gagal (exit {rc}): {tail[-650:]}")
 
     psd_path = find_generated_psd(save_dir)
     if psd_path is None:
-        raise RuntimeError("Inference selesai tetapi file .psd output tidak ditemukan.")
+        raise RuntimeError("Seluruh tahap selesai tetapi file .psd output tidak ditemukan.")
 
     return psd_path
 
@@ -383,8 +479,6 @@ def send_heartbeat(vps_url: str, secret: str, worker_id: str, status: str = "bus
 
 
 def process_job(args: argparse.Namespace, job: dict[str, Any], worker_id: str) -> None:
-    import threading
-
     job_id = str(job["id"])
     resolution = int(job.get("resolution", 768))
     seed = int(job.get("seed", 42))
@@ -408,7 +502,7 @@ def process_job(args: argparse.Namespace, job: dict[str, Any], worker_id: str) -
         out_dir.mkdir(parents=True, exist_ok=True)
 
         print(
-            f"[worker] claimed job {job_id} (res={resolution}, steps={args.steps}, seed={seed}, split_lr={split_lr})",
+            f"[worker] claimed job {job_id} (res={resolution}, steps={args.steps}, depth={args.depth_resolution}, seed={seed}, split_lr={split_lr})",
             flush=True,
         )
         download_input_image(args.vps_url, input_url, args.worker_secret, worker_id, input_path)
@@ -427,6 +521,7 @@ def process_job(args: argparse.Namespace, job: dict[str, Any], worker_id: str) -
                 split_lr=split_lr,
                 job_timeout_sec=args.job_timeout,
                 inference_steps=args.steps,
+                depth_resolution=args.depth_resolution,
             )
 
         print(f"[worker] uploading PSD ({psd_path.stat().st_size} bytes) for job {job_id}", flush=True)
@@ -461,21 +556,34 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--poll-interval", type=float, default=3.0, help="Polling interval in seconds")
     parser.add_argument("--steps", type=int, default=18, help="Diffusion steps (18=fast T4, 30=default quality)")
-    parser.add_argument("--job-timeout", type=int, default=1500, help="Per-job inference timeout in seconds")
+    parser.add_argument("--depth-resolution", type=int, default=512, help="Marigold depth resolution (512 recommended on T4)")
+    parser.add_argument("--job-timeout", type=int, default=2400, help="Per-job inference timeout in seconds")
     parser.add_argument("--worker-id", default=f"colab-{socket.gethostname()}", help="Worker identifier")
     parser.add_argument("--mock", action="store_true", help="Mock mode: emit multi-layer PSD without GPU")
     parser.add_argument("--once", action="store_true", help="Poll once (and process if a job exists), then exit")
+
+    # Internal isolated stage runner flags
+    parser.add_argument("--run-stage", choices=["layerdiff", "marigold", "psd"], default=None)
+    parser.add_argument("--stage-srcp", default="")
+    parser.add_argument("--stage-save-dir", default="")
+    parser.add_argument("--stage-resolution", type=int, default=768)
+    parser.add_argument("--stage-seed", type=int, default=42)
+    parser.add_argument("--stage-split-lr", action="store_true")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+
+    if args.run_stage is not None:
+        return execute_isolated_stage(args)
+
     if not args.vps_url or not args.worker_secret:
         print("Error: VPS_URL dan WORKER_SECRET wajib diisi via argumen atau environment variable.", file=sys.stderr)
         return 2
 
     print(
-        f"[worker] starting reverse-polling -> {args.vps_url} (id={args.worker_id}, mock={args.mock}, interval={args.poll_interval}s)",
+        f"[worker] starting reverse-polling -> {args.vps_url} (id={args.worker_id}, mock={args.mock}, steps={args.steps}, depth={args.depth_resolution}, interval={args.poll_interval}s)",
         flush=True,
     )
 
